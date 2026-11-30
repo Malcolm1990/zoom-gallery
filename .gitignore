@@ -1,0 +1,6 @@
+# Secrets and local environment settings never go in git
+.env
+.env.*
+
+# macOS folder metadata
+.DS_Store

@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zoom Gallery</title>
+  <style>
+    :root {
+      --bg: #07060b;
+      --panel: rgba(12, 10, 20, 0.72);
+      --text: #f1eefa;
+      --muted: #a49cbf;
+      --accent: #ffb347;
+      --border: rgba(255, 255, 255, 0.12);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+    canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: pointer; }
+
+    .paused-badge {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      padding: 10px 18px; border-radius: 999px; font-size: 14px; letter-spacing: 0.08em;
+      background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(10px);
+      pointer-events: none; opacity: 0; transition: opacity 0.2s;
+    }
+    body.paused .paused-badge { opacity: 1; }
+
+    .bar {
+      position: fixed; top: 16px; left: 16px; right: 16px;
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      padding: 10px 14px; border-radius: 14px;
+      background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(10px);
+    }
+    .bar h1 { font-size: 15px; margin: 0 auto 0 0; letter-spacing: 0.04em; font-weight: 600; }
+    .bar h1 span { color: var(--accent); }
+    button, .file-label {
+      font: inherit; font-size: 13px; color: var(--text); cursor: pointer;
+      padding: 7px 12px; border-radius: 9px; border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.06);
+    }
+    button:hover, .file-label:hover { background: rgba(255, 255, 255, 0.14); }
+    button.primary { background: var(--accent); color: #1a1205; border-color: transparent; font-weight: 600; }
+    button.primary:disabled { opacity: 0.5; cursor: default; }
+    .file-label input { display: none; }
+    label.ctrl { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+    input[type="range"] { width: 90px; accent-color: var(--accent); }
+    input[type="checkbox"] { accent-color: var(--accent); }
+
+    .strip {
+      position: fixed; left: 16px; right: 16px; bottom: 16px;
+      display: flex; gap: 8px; overflow-x: auto; padding: 8px;
+      border-radius: 14px; background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+    }
+    .strip img {
+      height: 56px; width: 84px; object-fit: cover; border-radius: 8px; cursor: pointer; flex: none;
+      border: 2px solid transparent; opacity: 0.7; transition: opacity 0.2s, border-color 0.2s;
+    }
+    .strip img:hover { opacity: 1; }
+    .strip img.active { border-color: var(--accent); opacity: 1; }
+
+    .drop-hint {
+      position: fixed; inset: 0; display: none; place-items: center;
+      background: rgba(7, 6, 11, 0.8); font-size: 22px; border: 3px dashed var(--accent);
+    }
+    body.dragging .drop-hint { display: grid; }
+    .credit { position: fixed; right: 20px; bottom: 100px; font-size: 11px; color: var(--muted);
+      padding: 3px 8px; border-radius: 6px; background: var(--panel); }
+    .credit a { color: inherit; }
+    .error { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <div class="bar">
+    <h1>Zoom <span>Gallery</span></h1>
+    <label class="file-label">Add photos
+      <input id="file-input" type="file" accept="image/*" multiple>
+    </label>
+    <label class="ctrl">Speed
+      <input id="duration" type="range" min="2" max="14" step="0.5" value="8">
+    </label>
+    <label class="ctrl"><input id="endless" type="checkbox" checked> Endless zoom</label>
+    <button id="morph-btn" class="primary">Morph ▸</button>
+  </div>
+
+  <div id="strip" class="strip"></div>
+  <div class="drop-hint">Drop photos to add them</div>
+  <div class="paused-badge">❚❚ Paused · click to resume</div>
+  <div class="credit">Stock photos: <a href="https://unsplash.com" target="_blank" rel="noopener">Unsplash</a> via <a href="https://picsum.photos" target="_blank" rel="noopener">Lorem Picsum</a></div>
+
+  <script type="module">
+    // Each incoming photo starts this many pixels across (measured on the screen's average side) and
+    // zooms up to full screen. At this tiny size what shows depends on where it lands between screen
+    // pixels and on the colors around it, so it varies by about a pixel: measured, it most often
+    // shows as 2 × 2, sometimes 2 × 1 or 3 × 2 (the photo keeps the screen's wider shape).
+    // Tiny starts mean a deep zoom, so the outgoing photo blurs as it is magnified.
+    const START_SIZE_PX = 2;
+    // The shader's soft edge reaches 1.45× past the photo's own frame (blendEnd at the start: 0.55 + 0.9),
+    // but its outermost part is too faint to see; the visible size is about frame size × this
+    // (measured: a 10 px setting shows as 10 px).
+    const SOFT_EDGE_REACH = 1.3;
+    // Each photo keeps a tiny copy for color lookups: its most common color, and where to zoom.
+    const COLOR_SAMPLE_SIZE = 64;
+    // Grid of candidate spots searched for the closest color, across the visible photo.
+    const SEARCH_COLUMNS = 96;
+    const SEARCH_ROWS = 64;
+    // One arc per photo: the new photo spirals into the center by this much (a quarter turn),
+    // in a random direction each time.
+    const ARC_TURN = Math.PI / 2;
+    // How quickly the arc closes in on the center. Lower keeps it curving later but lets the zoom
+    // push the starting dot further out first: at 4 it drifts out at most 1.43x before spiraling in.
+    const ARC_TIGHTNESS = 4;
+    // Only look for matching colors within this distance of the center (0..0.5), so even after
+    // drifting out and turning, the dot stays on screen and clear of the top bar (worst case 0.40).
+    const SEARCH_RADIUS = 0.28;
+    const MAX_TEXTURE_SIZE = 2048;
+    // If the tab was hidden, rAF pauses; cap the catch-up so the zoom resumes instead of leaping ahead.
+    const MAX_FRAME_STEP_MS = 100;
+
+    const canvas = document.getElementById('view');
+    const strip = document.getElementById('strip');
+    const morphButton = document.getElementById('morph-btn');
+    const durationInput = document.getElementById('duration');
+    const endlessInput = document.getElementById('endless');
+    const fileInput = document.getElementById('file-input');
+
+    const gl = canvas.getContext('webgl', { antialias: false });
+    if (!gl) {
+      document.body.innerHTML = '<div class="error">Your browser does not support WebGL, which this gallery needs.</div>';
+      throw new Error('WebGL unavailable');
+    }
+
+    const vertexSource = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+
+      void main() {
+        vUv = aPos * 0.5 + 0.5;
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+
+    const fragmentSource = `
+      precision highp float;
+      varying vec2 vUv;
+
+      uniform sampler2D uFrom;
+      uniform sampler2D uTo;
+      uniform float uFromAspect;
+      uniform float uToAspect;
+      uniform float uCanvasAspect;
+      uniform float uProgress;   // 0 = showing "from", 1 = showing "to"
+      uniform float uZoomDepth;  // the next photo starts e^uZoomDepth times smaller than the screen
+      uniform vec2 uTarget;      // screen spot (0..1) where the next photo starts
+      uniform vec2 uViewCenter;  // point of the outgoing photo's layout at the screen's center
+      uniform float uViewScale;  // how much of the outgoing photo's layout fits on screen (1 = all)
+
+      // Like CSS object-fit: cover, so any photo shape fills the screen without stretching.
+      vec2 coverUv(vec2 uv, float imageAspect) {
+        vec2 scale = uCanvasAspect > imageAspect
+          ? vec2(1.0, imageAspect / uCanvasAspect)
+          : vec2(uCanvasAspect / imageAspect, 1.0);
+        return (uv - 0.5) * scale + 0.5;
+      }
+
+      // Mirrored repeat: lets the incoming photo's soft edge extend past its own frame
+      // by reflecting it, instead of smearing its border pixels outward.
+      vec2 mirrorUv(vec2 uv) {
+        return 1.0 - abs(1.0 - mod(uv, 2.0));
+      }
+
+      // Position in the outgoing photo's layout for a screen position. The camera path (where it looks
+      // and how far it's zoomed) is planned in JavaScript so turns between zooms can glide.
+      vec2 fromLayoutUv(vec2 screenUv) {
+        return uViewCenter + (screenUv - 0.5) * uViewScale;
+      }
+
+      // The incoming photo is a tiny rectangle inside the outgoing one, centered on uTarget.
+      vec2 toLayoutUv(vec2 screenUv) {
+        float startScale = exp(-uZoomDepth);
+        return (fromLayoutUv(screenUv) - uTarget) / startScale + 0.5;
+      }
+
+      vec3 sampleFrom(vec2 screenUv) {
+        return texture2D(uFrom, coverUv(fromLayoutUv(screenUv), uFromAspect)).rgb;
+      }
+
+      vec3 sampleTo(vec2 screenUv) {
+        return texture2D(uTo, coverUv(mirrorUv(toLayoutUv(screenUv)), uToAspect)).rgb;
+      }
+
+      void main() {
+        float progress = uProgress;
+
+        vec3 fromColor = sampleFrom(vUv);
+        vec3 toColor   = sampleTo(vUv);
+
+        // Average colors in a ring around this pixel: a cheap blur showing each photo's local palette.
+        vec3 fromAverage = fromColor;
+        vec3 toAverage = toColor;
+        for (int i = 0; i < 8; i++) {
+          float angle = float(i) * 0.785398;
+          vec2 tap = vUv + vec2(cos(angle) / uCanvasAspect, sin(angle)) * 0.06;
+          fromAverage += sampleFrom(tap);
+          toAverage += sampleTo(tap);
+        }
+        fromAverage /= 9.0;
+        toAverage /= 9.0;
+
+        // Where this pixel sits in the incoming photo's frame: 0 at its center, 1 at its edge.
+        vec2 toUv = toLayoutUv(vUv);
+        vec2 offset = abs(toUv - 0.5) * 2.0;
+        float distanceToEdge = max(offset.x, offset.y);
+
+        // Wide soft blend zone for most of the zoom. Over the last 20% it tightens to the screen edge,
+        // so the final frame is exactly the plain photo and the next zoom starts from it seamlessly.
+        float settle = smoothstep(0.8, 1.0, progress);
+        float blendStart = mix(0.55, 1.0, settle);
+        float blendEnd = blendStart + mix(0.9, 0.0001, settle);
+        float showTo = 1.0 - smoothstep(blendStart, blendEnd, distanceToEdge);
+
+        // Toward its edge, shift the incoming photo's local colors to match the surrounding photo,
+        // keeping its own detail, so the border fades through matching colors instead of a seam.
+        float colorMatch = smoothstep(blendStart - 0.3, blendEnd, distanceToEdge) * (1.0 - settle);
+        vec3 matchedTo = clamp(toColor + (fromAverage - toAverage) * colorMatch, 0.0, 1.0);
+
+        gl_FragColor = vec4(mix(fromColor, matchedTo, showTo), 1.0);
+      }
+    `;
+
+    function compileShader(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(shader));
+      }
+      return shader;
+    }
+
+    const program = gl.createProgram();
+    gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vertexSource));
+    gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fragmentSource));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program));
+    }
+    gl.useProgram(program);
+
+    // One big triangle pair covering the screen; all the work happens per-pixel in the shader.
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+    const positionLocation = gl.getAttribLocation(program, 'aPos');
+    gl.enableVertexAttribArray(positionLocation);
+    gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+    const uniforms = {};
+    for (const name of ['uFrom', 'uTo', 'uFromAspect', 'uToAspect', 'uCanvasAspect',
+      'uProgress', 'uZoomDepth', 'uTarget', 'uViewCenter', 'uViewScale']) {
+      uniforms[name] = gl.getUniformLocation(program, name);
+    }
+    gl.uniform1i(uniforms.uFrom, 0);
+    gl.uniform1i(uniforms.uTo, 1);
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+    function createTexture(source) {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      // Photos are rarely power-of-two sized, which WebGL1 only allows with clamp + no mipmaps.
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      return texture;
+    }
+
+    // ---- Gallery state ----
+    const photos = []; // { texture, aspect, thumb }
+    let currentIndex = 0;
+    let previousIndex = null;
+    let nextIndex = 0;
+    let morphing = false;
+    let morphProgress = 0;      // 0..1 through the current photo-to-photo zoom
+    let morphIsEndless = false; // endless segments run at constant speed so they chain without a pause
+    let queuedIndex = null;     // a thumbnail clicked mid-zoom becomes the next photo to grow
+    let paused = false;         // clicking the gallery freezes the zoom on its current frame
+    let zoomTarget = [0.5, 0.5]; // screen spot (0..1) where the incoming photo appears
+    let zoomDepth = 1;           // natural log of how many times the incoming photo grows
+    let arcDirection = 1;        // +1 or −1: which way this photo's arc turns
+
+    function setPaused(value) {
+      paused = value;
+      document.body.classList.toggle('paused', paused);
+    }
+
+    // Downscale big camera photos so they don't eat GPU memory.
+    function toScaledCanvas(image, maxSize) {
+      const scale = Math.min(1, maxSize / Math.max(image.width, image.height));
+      const scaled = document.createElement('canvas');
+      scaled.width = Math.round(image.width * scale);
+      scaled.height = Math.round(image.height * scale);
+      scaled.getContext('2d').drawImage(image, 0, 0, scaled.width, scaled.height);
+      return scaled;
+    }
+
+    // A tiny copy of the photo (squashed to a square; positions are looked up as 0..1 fractions,
+    // so the squash doesn't matter) for fast color lookups in JavaScript.
+    function getColorSample(image) {
+      // Shrink by halves: one big jump makes the browser pick a few stray pixels per cell instead of
+      // averaging the area, and a single dark speck could then win the color match.
+      let current = image;
+      let width = image.width;
+      let height = image.height;
+      while (width > COLOR_SAMPLE_SIZE * 2 || height > COLOR_SAMPLE_SIZE * 2) {
+        width = Math.max(COLOR_SAMPLE_SIZE, Math.ceil(width / 2));
+        height = Math.max(COLOR_SAMPLE_SIZE, Math.ceil(height / 2));
+        const half = document.createElement('canvas');
+        half.width = width;
+        half.height = height;
+        half.getContext('2d').drawImage(current, 0, 0, width, height);
+        current = half;
+      }
+      const small = document.createElement('canvas');
+      small.width = COLOR_SAMPLE_SIZE;
+      small.height = COLOR_SAMPLE_SIZE;
+      const context = small.getContext('2d', { willReadFrequently: true });
+      context.drawImage(current, 0, 0, COLOR_SAMPLE_SIZE, COLOR_SAMPLE_SIZE);
+      return context.getImageData(0, 0, COLOR_SAMPLE_SIZE, COLOR_SAMPLE_SIZE).data;
+    }
+
+    // Most common color: group pixels into 8 shades per channel (512 buckets), take the fullest
+    // bucket, and return the average of the pixels in it so the color is exact, not a bucket edge.
+    function findDominantColor(pixels) {
+      const counts = new Uint32Array(512);
+      const sums = new Float64Array(512 * 3);
+      for (let i = 0; i < pixels.length; i += 4) {
+        const bucket = ((pixels[i] >> 5) << 6) | ((pixels[i + 1] >> 5) << 3) | (pixels[i + 2] >> 5);
+        counts[bucket]++;
+        sums[bucket * 3] += pixels[i];
+        sums[bucket * 3 + 1] += pixels[i + 1];
+        sums[bucket * 3 + 2] += pixels[i + 2];
+      }
+      let fullest = 0;
+      for (let bucket = 1; bucket < 512; bucket++) {
+        if (counts[bucket] > counts[fullest]) fullest = bucket;
+      }
+      const count = counts[fullest];
+      return [sums[fullest * 3] / count, sums[fullest * 3 + 1] / count, sums[fullest * 3 + 2] / count];
+    }
+
+    function addPhoto(source) {
+      const full = toScaledCanvas(source, MAX_TEXTURE_SIZE);
+      const colorSample = getColorSample(full);
+      const photo = {
+        texture: createTexture(full),
+        aspect: full.width / full.height,
+        thumb: toScaledCanvas(full, 200).toDataURL('image/jpeg', 0.8),
+        colorSample,
+        dominantColor: findDominantColor(colorSample),
+      };
+      photos.push(photo);
+      renderStrip();
+      return photo;
+    }
+
+    async function addFiles(files) {
+      const imageFiles = [...files].filter((file) => file.type.startsWith('image/'));
+      const hadOnlyDemos = photos.length > 0 && photos.every((photo) => photo.isDemo);
+      for (const file of imageFiles) {
+        try {
+          const bitmap = await createImageBitmap(file);
+          addPhoto(bitmap);
+          bitmap.close();
+        } catch (error) {
+          console.warn(`Could not load ${file.name}:`, error);
+        }
+      }
+      // Once the user brings real photos, the demo placeholders just get in the way.
+      if (hadOnlyDemos && photos.some((photo) => !photo.isDemo)) {
+        removeDemos();
+      }
+    }
+
+    function removeDemos() {
+      for (let i = photos.length - 1; i >= 0; i--) {
+        if (photos[i].isDemo) {
+          gl.deleteTexture(photos[i].texture);
+          photos.splice(i, 1);
+        }
+      }
+      currentIndex = 0;
+      previousIndex = null;
+      nextIndex = 0;
+      queuedIndex = null;
+      morphing = false;
+      morphProgress = 0;
+      renderStrip();
+      startEndlessIfIdle();
+    }
+
+    function renderStrip() {
+      strip.replaceChildren(...photos.map((photo, index) => {
+        const thumb = document.createElement('img');
+        thumb.src = photo.thumb;
+        thumb.alt = `Photo ${index + 1}`;
+        thumb.className = index === currentIndex ? 'active' : '';
+        thumb.addEventListener('click', () => startMorph(index));
+        return thumb;
+      }));
+      morphButton.disabled = photos.length < 2;
+    }
+
+    function pickRandomOther() {
+      if (photos.length < 2) return currentIndex;
+      // With 3+ photos, also skip the one we just left so it never bounces A → B → A.
+      const avoidPrevious = photos.length > 2;
+      let pick = currentIndex;
+      while (pick === currentIndex || (avoidPrevious && pick === previousIndex)) {
+        pick = Math.floor(Math.random() * photos.length);
+      }
+      return pick;
+    }
+
+    // Where on screen (0..1, y up like the shader) the incoming photo should appear: the visible spot
+    // of the current photo whose color is closest to the incoming photo's most common color.
+    function findZoomTarget(fromPhoto, toPhoto) {
+      const [targetRed, targetGreen, targetBlue] = toPhoto.dominantColor;
+      // Same crop as coverUv() in the shader, so we only consider parts of the photo on screen.
+      const canvasAspect = canvas.width / canvas.height;
+      const [scaleX, scaleY] = canvasAspect > fromPhoto.aspect
+        ? [1, fromPhoto.aspect / canvasAspect]
+        : [canvasAspect / fromPhoto.aspect, 1];
+
+      let best = { distance: Infinity, x: 0.5, y: 0.5 };
+      for (let row = 0; row < SEARCH_ROWS; row++) {
+        for (let column = 0; column < SEARCH_COLUMNS; column++) {
+          const screenX = 0.5 + SEARCH_RADIUS * (2 * (column + 0.5) / SEARCH_COLUMNS - 1);
+          const screenY = 0.5 + SEARCH_RADIUS * (2 * (row + 0.5) / SEARCH_ROWS - 1);
+          if (Math.hypot(screenX - 0.5, screenY - 0.5) > SEARCH_RADIUS) continue;
+          const imageX = (screenX - 0.5) * scaleX + 0.5;
+          const imageY = (screenY - 0.5) * scaleY + 0.5;
+          // Sample rows run top-down, but shader y runs bottom-up.
+          const sampleX = Math.min(COLOR_SAMPLE_SIZE - 1, Math.floor(imageX * COLOR_SAMPLE_SIZE));
+          const sampleY = Math.min(COLOR_SAMPLE_SIZE - 1, Math.floor((1 - imageY) * COLOR_SAMPLE_SIZE));
+          const i = (sampleY * COLOR_SAMPLE_SIZE + sampleX) * 4;
+          const pixels = fromPhoto.colorSample;
+          const distance = (pixels[i] - targetRed) ** 2 + (pixels[i + 1] - targetGreen) ** 2 + (pixels[i + 2] - targetBlue) ** 2;
+          if (distance < best.distance) best = { distance, x: screenX, y: screenY };
+        }
+      }
+      return [best.x, best.y];
+    }
+
+    // ---- Camera path ----
+    // Each photo travels one smooth arc: from its matching-color spot it spirals a quarter turn into
+    // the center while it grows. The camera is placed to put the photo on that arc, so the zoom
+    // speed never changes. The arc's distance curve, (1 + (depth + k)p)(1 − p)^k, starts out moving
+    // exactly as the zoom carries the dot and ends at the center with no speed left, so every photo's
+    // arc begins and ends with the zoom heading straight in, and one arc flows into the next.
+    function planCameraPath() {
+      arcDirection = Math.random() < 0.5 ? -1 : 1;
+    }
+
+    function cameraAt(progress) {
+      const scale = Math.exp(-zoomDepth * progress);
+      const distance = (1 + (zoomDepth + ARC_TIGHTNESS) * progress) * (1 - progress) ** ARC_TIGHTNESS;
+      const eased = progress * progress * (3 - 2 * progress); // the turn starts and ends gently
+      const angle = arcDirection * ARC_TURN * eased;
+      const startX = zoomTarget[0] - 0.5;
+      const startY = zoomTarget[1] - 0.5;
+      // Where the new photo's center should be on screen, relative to the screen center.
+      const offsetX = distance * (startX * Math.cos(angle) - startY * Math.sin(angle));
+      const offsetY = distance * (startX * Math.sin(angle) + startY * Math.cos(angle));
+      // The photo sits at zoomTarget in the outgoing layout; aim the camera so it shows up at the offset.
+      return {
+        center: [zoomTarget[0] - offsetX * scale, zoomTarget[1] - offsetY * scale],
+        scale,
+      };
+    }
+
+    function startMorph(targetIndex = pickRandomOther()) {
+      if (photos.length < 2 || targetIndex === currentIndex) return;
+      if (morphing) {
+        // Mid-zoom: line it up as the next photo instead of interrupting the motion.
+        if (morphIsEndless && targetIndex !== nextIndex) queuedIndex = targetIndex;
+        return;
+      }
+      nextIndex = targetIndex;
+      zoomTarget = findZoomTarget(photos[currentIndex], photos[nextIndex]);
+      planCameraPath();
+      morphing = true;
+      morphProgress = 0;
+      morphIsEndless = endlessInput.checked;
+    }
+
+    function startEndlessIfIdle() {
+      if (endlessInput.checked && !morphing) startMorph();
+    }
+
+    // Called when the growing photo has filled the screen.
+    function arriveAtNextPhoto() {
+      previousIndex = currentIndex;
+      currentIndex = nextIndex;
+      if (endlessInput.checked && photos.length > 1) {
+        // Keep the leftover progress so the new segment picks up exactly where the last one ended.
+        morphProgress -= 1;
+        morphIsEndless = true;
+        nextIndex = queuedIndex !== null && queuedIndex !== currentIndex ? queuedIndex : pickRandomOther();
+        zoomTarget = findZoomTarget(photos[currentIndex], photos[nextIndex]);
+        planCameraPath();
+      } else {
+        morphing = false;
+        morphProgress = 0;
+      }
+      queuedIndex = null;
+      renderStrip();
+    }
+
+    // ---- Demo photos so the gallery works before you add your own ----
+    function makeDemoImage(hueA, hueB, drawShapes) {
+      const demo = document.createElement('canvas');
+      demo.width = 1200;
+      demo.height = 800;
+      const ctx = demo.getContext('2d');
+      const gradient = ctx.createLinearGradient(0, 0, 0, demo.height);
+      gradient.addColorStop(0, `hsl(${hueA} 70% 55%)`);
+      gradient.addColorStop(1, `hsl(${hueB} 70% 25%)`);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, demo.width, demo.height);
+      drawShapes(ctx, demo.width, demo.height);
+      return demo;
+    }
+
+    const demoImages = [
+      makeDemoImage(30, 280, (ctx, width, height) => { // sunset
+        ctx.fillStyle = 'hsl(45 100% 70%)';
+        ctx.beginPath(); ctx.arc(width / 2, height * 0.62, 150, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = 'hsl(260 40% 12%)';
+        ctx.fillRect(0, height * 0.68, width, height);
+      }),
+      makeDemoImage(195, 220, (ctx, width, height) => { // mountains
+        ctx.fillStyle = 'hsl(210 30% 20%)';
+        ctx.beginPath(); ctx.moveTo(0, height);
+        for (let x = 0; x <= width; x += 150) ctx.lineTo(x, height * (0.4 + 0.25 * Math.abs(Math.sin(x * 0.01))));
+        ctx.lineTo(width, height); ctx.fill();
+      }),
+      makeDemoImage(120, 160, (ctx, width, height) => { // forest
+        ctx.fillStyle = 'hsl(140 50% 15%)';
+        for (let x = 40; x < width; x += 90) {
+          ctx.beginPath(); ctx.moveTo(x, height * 0.3); ctx.lineTo(x - 50, height); ctx.lineTo(x + 50, height); ctx.fill();
+        }
+      }),
+      makeDemoImage(320, 250, (ctx, width, height) => { // neon rings
+        ctx.lineWidth = 14;
+        for (let ring = 0; ring < 6; ring++) {
+          ctx.strokeStyle = `hsl(${180 + ring * 25} 100% 65%)`;
+          ctx.beginPath(); ctx.arc(width / 2, height / 2, 60 + ring * 55, 0, Math.PI * 2); ctx.stroke();
+        }
+      }),
+    ];
+    // ---- Stock photos (Unsplash photos served by Lorem Picsum, which allows cross-origin use in WebGL) ----
+    const STOCK_PHOTO_IDS = [
+      10, 15, 29, 1015, 1016, 1018, 1036, 1039, 1043, 1050, 1069, 1074,
+      1002, 1011, 1013, 1019, 1020, 1021, 1022, 1024, 1025, 1035, 1040, 1080,
+    ];
+
+    function loadImage(url) {
+      return new Promise((resolve, reject) => {
+        const image = new Image();
+        // Without this, WebGL refuses to read pixels from another site's image.
+        image.crossOrigin = 'anonymous';
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error(`Failed to load ${url}`));
+        image.src = url;
+      });
+    }
+
+    async function loadStockPhotos() {
+      const results = await Promise.allSettled(STOCK_PHOTO_IDS.map(async (id) => {
+        const image = await loadImage(`https://picsum.photos/id/${id}/1600/1067`);
+        addPhoto(image);
+        startEndlessIfIdle();
+      }));
+      const failures = results.filter((result) => result.status === 'rejected');
+      if (failures.length > 0) console.warn(`${failures.length} stock photos failed to load`);
+
+      // Offline or blocked: fall back to the drawn demos so there's still something to morph.
+      if (photos.length === 0) {
+        for (const demo of demoImages) addPhoto(demo).isDemo = true;
+        startEndlessIfIdle();
+      }
+    }
+    loadStockPhotos();
+
+    // ---- Rendering ----
+    function resize() {
+      // The shader runs for every pixel, so cap the pixel ratio to keep retina screens smooth.
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+      canvas.width = Math.round(window.innerWidth * pixelRatio);
+      canvas.height = Math.round(window.innerHeight * pixelRatio);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      // How far to zoom so the incoming photo, soft edge included, starts START_SIZE_PX across and
+      // grows to fill the screen; depends on window size. The average side (√(width × height)) sits
+      // between the photo's wide and narrow sides, so it comes out close to square at this size.
+      // (The shader scales by e^depth, so depth is the natural log of the size ratio.)
+      const averageSide = Math.sqrt(window.innerWidth * window.innerHeight);
+      zoomDepth = Math.log((averageSide * SOFT_EDGE_REACH) / START_SIZE_PX);
+      gl.uniform1f(uniforms.uZoomDepth, zoomDepth);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    const easeInOut = (x) => x * x * (3 - 2 * x);
+
+    let lastFrameTime = performance.now();
+
+    function frame(now) {
+      const stepMs = Math.min(now - lastFrameTime, MAX_FRAME_STEP_MS);
+      lastFrameTime = now;
+
+      if (morphing && !paused) {
+        // Advancing a bit each frame (rather than timing from a start point) lets the Speed
+        // slider change mid-zoom, or a pause, without the picture jumping.
+        morphProgress += stepMs / (Number(durationInput.value) * 1000);
+        if (morphProgress >= 1) arriveAtNextPhoto();
+      }
+      // Endless mode keeps a constant speed so segments join seamlessly; a single morph eases in and out.
+      const progress = morphing ? (morphIsEndless ? morphProgress : easeInOut(morphProgress)) : 0;
+
+      const fromPhoto = photos[currentIndex];
+      const toPhoto = photos[morphing ? nextIndex : currentIndex];
+      if (fromPhoto && toPhoto) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, fromPhoto.texture);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, toPhoto.texture);
+        gl.uniform1f(uniforms.uFromAspect, fromPhoto.aspect);
+        gl.uniform1f(uniforms.uToAspect, toPhoto.aspect);
+        gl.uniform1f(uniforms.uCanvasAspect, canvas.width / canvas.height);
+        gl.uniform1f(uniforms.uProgress, progress);
+        // While idle there is no incoming photo; park its spot far off-screen so no tiny copy shows.
+        const [targetX, targetY] = morphing ? zoomTarget : [-10, -10];
+        gl.uniform2f(uniforms.uTarget, targetX, targetY);
+        const camera = morphing ? cameraAt(progress) : { center: [0.5, 0.5], scale: 1 };
+        gl.uniform2f(uniforms.uViewCenter, camera.center[0], camera.center[1]);
+        gl.uniform1f(uniforms.uViewScale, camera.scale);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+
+    // ---- Controls ----
+    // Only the photo area toggles pause; the bar and thumbnail strip sit on top and get their own clicks.
+    canvas.addEventListener('click', () => setPaused(!paused));
+    // Asking for a morph while paused means "go", so resume too.
+    morphButton.addEventListener('click', () => { setPaused(false); startMorph(); });
+    // Turning it off lets the current zoom finish and stop on that photo.
+    endlessInput.addEventListener('change', startEndlessIfIdle);
+    fileInput.addEventListener('change', async () => {
+      await addFiles(fileInput.files);
+      fileInput.value = '';
+    });
+    window.addEventListener('keydown', (event) => {
+      if (event.code === 'Space') { event.preventDefault(); setPaused(false); startMorph(); }
+    });
+
+    window.addEventListener('dragover', (event) => { event.preventDefault(); document.body.classList.add('dragging'); });
+    window.addEventListener('dragleave', (event) => {
+      if (event.relatedTarget === null) document.body.classList.remove('dragging');
+    });
+    window.addEventListener('drop', async (event) => {
+      event.preventDefault();
+      document.body.classList.remove('dragging');
+      await addFiles(event.dataTransfer.files);
+    });
+
+    startEndlessIfIdle();
+  </script>
+</body>
+</html>
